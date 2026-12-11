@@ -1,0 +1,12 @@
+{
+  "id": "PROD-4530",
+  "title": "Users randomly logged out; 'session not found' errors spiking",
+  "status": "open",
+  "severity": null,
+  "labels": [],
+  "assignee": null,
+  "opened_at": "2026-05-20T09:12:40Z",
+  "reporter": "support-escalations@bts-synthetic.example",
+  "body": "Support has received 63 tickets in the last 40 minutes from users who are signed out mid-session and have to log in again. auth-service logs show a rising rate of `SessionNotFoundException: session key not found in store` (about 1.8% of authenticated requests, up from ~0.05%). Affects web and mobile, all regions, no single tenant stands out. Login itself works; the session is lost a few minutes later. No alerts fired on auth-service availability. Nobody has confirmed whether Redis memory/eviction metrics look abnormal.",
+  "comments": []
+}
