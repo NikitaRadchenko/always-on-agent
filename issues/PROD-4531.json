@@ -1,0 +1,12 @@
+{
+  "id": "PROD-4531",
+  "title": "Image uploads failing with 403 SignatureExpired on slow connections",
+  "status": "open",
+  "severity": null,
+  "labels": [],
+  "assignee": null,
+  "opened_at": "2026-05-20T10:05:12Z",
+  "reporter": "support-escalations@bts-synthetic.example",
+  "body": "Since roughly 03:00 UTC, mobile users on slower connections report that product photo uploads fail near the end with HTTP 403 `SignatureExpired` from the upload endpoint. Fast connections mostly succeed. Reported on iOS, Android and web, in every region, so it does not look like a single-region CDN problem. Backend error rate for POST /uploads/images is up 6x; latency before failure is 4-5 minutes. No deploy to the upload service itself.",
+  "comments": []
+}
