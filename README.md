@@ -57,3 +57,39 @@ gh issue list -R NikitaRadchenko/always-on-agent --state all
 
 Reset a demo incident: `demo/reset.sh PROD-4531`, and also delete or rename its GitHub issue,
 because dedupe checks GitHub too. Scheduling (not started by default): `/loop 1m ./cycle.sh`.
+
+---
+
+# AI Simian Army (chaos → investigate → evaluate)
+
+```
+chaos/simulator.py ──writes──► telemetry/events.jsonl (append-only logs/metrics/alerts/deploys) + issues/PROD-6xxx.json (customer ticket)
+        │                                   ▲ read-only
+        └─ ground truth ► ~/.simian-army-private/ (PRIVATE)       monitor_mcp/server.py (MCP, 8 read-only tools)
+                                  │                                        ▲ the Investigator chooses which tools to call
+                                  ▼                                        │
+                    evaluator/evaluate.py ◄── .agent-state/reports ── agent/investigator.py ──► GitHub issue (fork only)
+```
+
+- **Independence:** the Investigator only sees what the MCP server exposes (issues, telemetry, deploys, runbooks).
+  Ground truth lives outside the repo (`SIMIAN_PRIVATE_DIR`, default `~/.simian-army-private`); neither the MCP server nor
+  the Investigator ever reads it. The Evaluator is the only reader, and it never feeds anything back.
+- **Simulator:** Haiku designs the scenario and each phase of telemetry; Python picks the fault archetype/severity, validates
+  every event (type, service, time window), emits the trigger deploy itself (causal anchor) and appends events.
+- **Evaluator:** root-cause verdict (Haiku judge vs. truth), severity exact/off-by-N, time to diagnose, tool calls.
+
+```bash
+# One command, full demo (~2 min, creates NO GitHub issue):
+DRY_RUN=1 ./demo/simian_demo.sh
+# Same, but files the real GitHub issue in the fork:
+./demo/simian_demo.sh
+
+# Or step by step:
+python3 chaos/simulator.py demo                 # generate one incident (~75s); prints READY: PROD-6xxx
+INVESTIGATOR_DRY_RUN=1 ./cycle.sh               # investigate via MCP, print what would be filed
+./cycle.sh                                      # investigate and create the GitHub issue (deduped)
+python3 evaluator/evaluate.py PROD-6xxx         # compare with private ground truth
+python3 chaos/simulator.py new|step ID|status   # finer control
+python3 chaos/simulator.py run --interval 300 --max 3   # NOT started by default: one scenario per interval
+INVESTIGATOR_MODE=static ./cycle.sh             # legacy mode (no MCP; runbooks/deploys pasted into the prompt)
+```

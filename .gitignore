@@ -1,2 +1,4 @@
 .agent-state/
 __pycache__/
+telemetry/
+issues/PROD-6*.json
