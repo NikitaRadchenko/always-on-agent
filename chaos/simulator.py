@@ -12,7 +12,7 @@ Commands:
   run --interval S --max N               (NOT started by default) one new scenario every S seconds
   status                                 list scenarios (progress only, no ground truth)
 """
-import argparse, fcntl, json, os, random, sys, time
+import argparse, fcntl, json, os, random, shutil, sys, time
 from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agent"))
 from llm import ask_json
@@ -33,10 +33,16 @@ ARCHETYPES = {
 }
 SEV_GUIDE = {"P0": "total outage for all customers", "P1": "major degradation affecting most customers or a core function",
              "P2": "partial/minor degradation for a subset of users", "P3": "minor, low-impact issue"}
+# Observable impact each severity must produce (mirrors runbooks/severity-guide.md, which the Investigator reads via MCP).
+IMPACT = {
+    "P1": dict(max_err_pct=50, text="CORE customer function (checkout/login/search/orders) failing for MOST customers: peak error rate 15-40%, p99 latency 5-10x baseline, 2-3 page-level alerts firing. The ticket should describe a widespread failure."),
+    "P2": dict(max_err_pct=10, text="noticeable degradation for a SUBSET of customers, retry often works: peak error rate 2-8%, p99 latency 2-3x baseline, at most ONE warning-level alert. The ticket should describe intermittent trouble for some users."),
+    "P3": dict(max_err_pct=1.0, text="minor impact, few customers notice, delays but nothing lost: peak error rate 0.2-0.8%, p99 latency under 1.5x baseline, NO page-level alert (at most one low-urgency warning), non-core/background function. The ticket should describe an occasional minor annoyance by a few users."),
+}
 PHASES = [  # (name, window start/end in minutes before 'now', description)
     ("baseline+trigger", (-75, -45), "Healthy baseline operation; the triggering change is deployed at the very end of this window (Python emits the deploy event itself). Include normal INFO logs and steady metrics for several services."),
     ("degradation", (-45, -20), "Subtle early symptoms only: WARN logs, slowly drifting metrics on the fault service and its direct neighbours. No customer-visible outage yet. Still include unrelated noise from other services."),
-    ("impact", (-20, 0), "Clear customer impact: ERROR logs, sharply degraded metrics, alerts firing, plus the customer/support ticket."),
+    ("impact", (-20, 0), "Customer impact at its PEAK for this scenario's impact profile (see profile; do not exceed it): matching logs, metrics, alerts, plus the customer/support ticket."),
 ]
 TYPES = {"log", "metric", "alert", "deploy"}
 
@@ -58,6 +64,22 @@ def next_incident_id():
             for n in os.listdir(d) if n.startswith("PROD-") and n[5:9].isdigit()}
     return f"PROD-{max([6000] + [u + 1 for u in used if u >= 6000])}"
 
+def archive_telemetry():
+    """Preserve history, isolate scenarios: move the live store to telemetry/archive/ (never deleted)."""
+    if os.path.exists(EVENTS) and os.path.getsize(EVENTS) > 0:
+        d = os.path.join(os.path.dirname(EVENTS), "archive"); os.makedirs(d, exist_ok=True)
+        dst = os.path.join(d, f"events-{now().strftime('%Y%m%dT%H%M%SZ')}.jsonl")
+        shutil.move(EVENTS, dst); log(f"previous telemetry archived -> {os.path.relpath(dst, ROOT)}")
+
+def err_pct_violations(evs, cap):
+    bad = []
+    for e in evs:
+        if e["type"] == "metric" and any(k in e["name"].lower() for k in ("error", "5xx", "fail")):
+            u = str(e.get("unit", "")).lower(); v = e["value"]
+            pct = v if ("percent" in u or "%" in u) else (v * 100 if u in ("ratio", "fraction") else None)
+            if pct is not None and pct > cap * 1.5: bad.append((e["name"], v, u))
+    return bad
+
 def append_events(evs):
     os.makedirs(os.path.dirname(EVENTS), exist_ok=True)
     with open(EVENTS, "a") as f:
@@ -68,23 +90,24 @@ def append_events(evs):
 def cmd_new(archetype=None, severity=None):
     rnd = random.Random()
     archetype = archetype or rnd.choice(list(ARCHETYPES))
-    severity = severity or rnd.choice(["P1", "P2", "P2", "P3"])
+    severity = severity or rnd.choice(["P1", "P2", "P3"])
+    archive_telemetry()   # isolation: every scenario starts with an empty live telemetry store
     desc, svc = ARCHETYPES[archetype]
     plan = ask_json(f"""You design a REALISTIC synthetic production incident for a chaos exercise.
-Fault archetype: {desc}. Fault service: {svc}. Target severity: {severity} ({SEV_GUIDE[severity]}).
+Fault archetype: {desc}. Fault service: {svc}. Target severity: {severity}. Required observable impact profile: {IMPACT[severity]['text']}
 Services in the platform: {SERVICES}. Reply with ONLY one JSON object with keys:
  "root_cause": one precise sentence naming the exact change and mechanism,
  "causal_chain": [3-5 short strings, cause -> effect, in order],
  "trigger": {{"service": str, "version": "vX.Y.Z", "commit": 7-hex, "summary": "what the engineer would write in a deploy note (do NOT hint at the failure)", "files_changed": [str]}},
  "affected_services": [services degraded, including "{svc}"],
- "metrics": [{{"service": str, "name": str, "unit": str, "baseline": number, "degraded": number}} (4-6 entries; baseline=healthy value, degraded=value at peak of the incident)],
+ "metrics": [{{"service": str, "name": str, "unit": str, "baseline": number, "degraded": number}} (4-6 entries; baseline=healthy value, degraded=value at peak of the incident; error-rate metrics MUST use unit "percent" and respect the impact profile),
  "customer_symptom": "what customers experience, in plain words (no internals)".""", MODEL)
     for k in ("root_cause", "causal_chain", "trigger", "affected_services", "metrics", "customer_symptom"):
         if k not in plan: raise RuntimeError(f"plan missing {k}")
     sid = next_incident_id()
     sc = {"incident_id": sid, "archetype": archetype, "fault_service": svc,
           "expected_severity": severity, "root_cause": plan["root_cause"], "plan": plan,
-          "phase": 0, "emitted_tail": [], "created_at": iso(now()), "anchor": iso(now())}
+          "impact_profile": IMPACT[severity]["text"], "phase": 0, "emitted_tail": [], "created_at": iso(now()), "anchor": iso(now())}
     save(sc)
     log(f"scenario {sid} created (ground truth stored privately; not displayed)")
     return sid
@@ -113,17 +136,24 @@ def cmd_step(sid):
     prompt = f"""You generate REALISTIC production telemetry for a simulated incident (observable data only).
 SECRET scenario (never state it, quote it, or hint at it in any message): {json.dumps({k: plan[k] for k in ('root_cause','causal_chain','trigger','affected_services','metrics')})}
 Phase {ph+1}/{len(PHASES)} "{name}": {desc}
+Impact profile for this incident (observable telemetry MUST stay consistent with it; earlier phases ramp up gradually, only the last phase reaches the peak): {sc['impact_profile']}
 Window: {iso(lo)} to {iso(hi)} (all timestamps must fall inside it, format YYYY-MM-DDTHH:MM:SSZ).
 Already emitted (keep consistent with it; do not repeat it): {json.dumps(sc['emitted_tail'][-12:])}
 Rules: logs must look like real service logs (timestamps aside: logger names, request ids, hosts, durations, stack-trace fragments, error codes), NOT explanations of the cause.
 Metrics must drift smoothly from "baseline" towards "degraded" per the secret metrics list, consistent with the phase.
-Include 4-6 unrelated, benign events from other services as noise. Emit 18-26 events.
+Include 4-6 unrelated, benign events from other services as noise. Emit 12-16 events.
 Event shapes: {{"ts","type":"log","service","level":"INFO|WARN|ERROR","message"}} | {{"ts","type":"metric","service","name","value","unit"}} | {{"ts","type":"alert","service","name","message"}} (alerts only when a threshold would genuinely be crossed).
 Services allowed: {sorted(known)}. NO "deploy" events (the system emits them).
 {'Also include "incident": {"title","body","reporter"} - a ticket written by SUPPORT from the CUSTOMER view of this symptom: ' + plan["customer_symptom"] + '. No internals, no root cause, no service names unless a customer would know them.' if last_phase else ''}
 Reply with ONLY one JSON object: {{"events": [...]{', "incident": {...}' if last_phase else ''}}}"""
-    res = ask_json(prompt, MODEL)
-    evs = clean_events(res.get("events", []), lo, hi, known)
+    cap = IMPACT[sc["expected_severity"]]["max_err_pct"]
+    for attempt in (1, 2):
+        res = ask_json(prompt, MODEL)
+        evs = clean_events(res.get("events", []), lo, hi, known)
+        bad = err_pct_violations(evs, cap)
+        if not bad: break
+        log(f"{sid}: attempt {attempt} violated impact profile {bad[:2]}; regenerating" if attempt == 1 else f"{sid}: still inconsistent")
+    else: raise RuntimeError(f"telemetry inconsistent with {sc['expected_severity']} impact profile: {bad[:3]}")
     if len(evs) < 8: raise RuntimeError(f"too few valid events ({len(evs)}); not committing this step")
     if ph == 0:  # causal anchor emitted by Python, not left to the LLM
         t = plan["trigger"]
@@ -146,8 +176,8 @@ Reply with ONLY one JSON object: {{"events": [...]{', "incident": {...}' if last
     log(f"{sid}: phase {ph+1}/{len(PHASES)} '{name}' emitted {len(evs)} events")
     return True
 
-def cmd_demo(delay):
-    sid = cmd_new()
+def cmd_demo(delay, archetype=None, severity=None):
+    sid = cmd_new(archetype, severity)
     for i in range(len(PHASES)):
         cmd_step(sid)
         if delay and i < len(PHASES) - 1: time.sleep(delay)
@@ -170,11 +200,12 @@ if __name__ == "__main__":
     n = sp.add_parser("new"); n.add_argument("--archetype", choices=list(ARCHETYPES)); n.add_argument("--severity", choices=list(SEV_GUIDE))
     s = sp.add_parser("step"); s.add_argument("id")
     d = sp.add_parser("demo"); d.add_argument("--delay", type=float, default=0)
+    d.add_argument("--archetype", choices=list(ARCHETYPES)); d.add_argument("--severity", choices=list(SEV_GUIDE))
     r = sp.add_parser("run"); r.add_argument("--interval", type=float, required=True); r.add_argument("--max", type=int, default=1)
     sp.add_parser("status")
     a = ap.parse_args()
     if a.c == "new": print(cmd_new(a.archetype, a.severity))
     elif a.c == "step": cmd_step(a.id)
-    elif a.c == "demo": cmd_demo(a.delay)
+    elif a.c == "demo": cmd_demo(a.delay, a.archetype, a.severity)
     elif a.c == "run": cmd_run(a.interval, a.max)
     else: cmd_status()

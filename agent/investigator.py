@@ -122,8 +122,9 @@ and test competing hypotheses (e.g. compare metric baselines, check what changed
 neighbouring services). Use at most ~12 tool calls. You may NOT claim to have taken any action.
 Be calibrated: separate what the data shows from what you infer; list what is unknown and what you could not check.
 Cite concrete evidence (service, timestamp, log line, metric value, deploy version/commit).
-Severity: P0 all customers/outage, P1 major degradation (most customers or a core function), P2 partial/minor,
-P3 single user / non-urgent. If a runbook has a severity guide, use it.
+Severity: BEFORE assigning it, find the severity guide among the runbooks (list_runbooks) and read it with get_runbook.
+Apply its criteria to the numbers you actually measured (error rate, latency vs. baseline, alerts, customer scope) and
+quote both the criteria and the measured values in "severity_rationale". Do not infer severity from how alarming the cause sounds.
 
 Reply, when finished, with ONLY one JSON object, no markdown fences, with keys:
   "severity", "severity_rationale", "summary", "likely_root_cause" (name the specific change and mechanism if evidenced),

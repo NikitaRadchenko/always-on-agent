@@ -57,5 +57,9 @@ Confidence   : {x['investigator_confidence']}""")
 
 if __name__ == "__main__":
     if len(sys.argv) < 2: print(__doc__); sys.exit(2)
-    ids = [n[:-5] for n in sorted(os.listdir(os.path.join(ROOT, ".agent-state", "reports"))) if n.startswith("PROD-6")] if sys.argv[1] == "--all" else [sys.argv[1]]
+    if sys.argv[1] == "--latest":
+        d = os.path.join(ROOT, ".agent-state", "reports")
+        ids = [max((os.path.join(d, n) for n in os.listdir(d) if n.endswith(".json")), key=os.path.getmtime)]
+        ids = [os.path.basename(ids[0])[:-5]]
+    else: ids = [n[:-5] for n in sorted(os.listdir(os.path.join(ROOT, ".agent-state", "reports"))) if n.startswith("PROD-6")] if sys.argv[1] == "--all" else [sys.argv[1]]
     for i in ids: show(evaluate(i))
